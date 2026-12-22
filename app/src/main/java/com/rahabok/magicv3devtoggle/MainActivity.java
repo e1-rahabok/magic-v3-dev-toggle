@@ -9,9 +9,11 @@ import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -161,8 +163,31 @@ public class MainActivity extends Activity {
                 busy = false;
                 toggleButton.setEnabled(true);
                 applySnapshot(result.snapshot, result.summary, result.recoveryAction);
+                updateKeepAlive(targetEnable, result.snapshot);
             });
         });
+    }
+
+    /** Keep Wi-Fi + CPU awake while ON; release on OFF. Also ask for the battery exemption once. */
+    private void updateKeepAlive(boolean targetEnable, DevModeController.StatusSnapshot snap) {
+        if (targetEnable && (snap.usbDebugOn || snap.wifiDebugOn)) {
+            KeepAliveService.start(this);
+            requestBatteryExemption();
+        } else if (!targetEnable) {
+            KeepAliveService.stop(this);
+        }
+    }
+
+    private void requestBatteryExemption() {
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        if (pm == null || pm.isIgnoringBatteryOptimizations(getPackageName())) return;
+        try {
+            startActivity(new Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + getPackageName())));
+        } catch (Exception e) {
+            Toast.makeText(this, "Allow unrestricted battery use for Dev Toggle in Settings", Toast.LENGTH_LONG).show();
+        }
     }
 
     private void refreshUi() {
@@ -174,6 +199,7 @@ public class MainActivity extends Activity {
                     DevModeController.RecoveryAction.SHOW_ADB_GRANT
             );
         } else if (snap.isAllOn()) {
+            KeepAliveService.start(this);
             applySnapshot(snap, "Ready for wireless & wired ADB.", DevModeController.RecoveryAction.NONE);
         } else if (snap.isAllOff()) {
             applySnapshot(snap, "Tap to turn ON Developer, USB & Wireless debugging.", DevModeController.RecoveryAction.NONE);
@@ -201,11 +227,12 @@ public class MainActivity extends Activity {
         }
 
         statusRow.setText(String.format(
-                "Dev: %s   •   USB: %s   •   Wi-Fi ADB: %s   •   Wi-Fi: %s",
+                "Dev: %s   •   USB: %s   •   Wi-Fi ADB: %s   •   Wi-Fi: %s   •   Awake: %s",
                 snap.devOptionsOn ? "ON" : "OFF",
                 snap.usbDebugOn ? "ON" : "OFF",
                 snap.wifiDebugOn ? "ON" : "OFF",
-                snap.wifiConnected ? "OK" : "NONE"
+                snap.wifiConnected ? "OK" : "NONE",
+                snap.stayAwakeOn ? "ON" : "OFF"
         ));
 
         messageView.setText(message);

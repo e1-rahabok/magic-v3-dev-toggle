@@ -20,6 +20,14 @@ public class DevModeController {
     public static final String KEY_DEV_OPTIONS = Settings.Global.DEVELOPMENT_SETTINGS_ENABLED;
     public static final String KEY_USB_DEBUG = Settings.Global.ADB_ENABLED;
     public static final String KEY_WIFI_DEBUG = "adb_wifi_enabled";
+    /** Developer options "Stay awake": keep the screen on (so it never locks) while charging. */
+    public static final String KEY_STAY_AWAKE = Settings.Global.STAY_ON_WHILE_PLUGGED_IN;
+
+    /** BATTERY_PLUGGED_AC | USB | WIRELESS | DOCK = 1 | 2 | 4 | 8 */
+    private static final int STAY_AWAKE_ALL_SOURCES = 15;
+
+    private static final String PREFS = "dev_toggle";
+    private static final String PREF_PREV_STAY_AWAKE = "prev_stay_awake";
 
     private static final int MAX_RETRIES = 3;
     private static final long[] BACKOFF_MS = {250L, 500L, 1000L};
@@ -37,18 +45,21 @@ public class DevModeController {
         public final boolean wifiDebugOn;
         public final boolean hasPermission;
         public final boolean wifiConnected;
+        public final boolean stayAwakeOn;
 
         public StatusSnapshot(
                 boolean devOptionsOn,
                 boolean usbDebugOn,
                 boolean wifiDebugOn,
                 boolean hasPermission,
-                boolean wifiConnected) {
+                boolean wifiConnected,
+                boolean stayAwakeOn) {
             this.devOptionsOn = devOptionsOn;
             this.usbDebugOn = usbDebugOn;
             this.wifiDebugOn = wifiDebugOn;
             this.hasPermission = hasPermission;
             this.wifiConnected = wifiConnected;
+            this.stayAwakeOn = stayAwakeOn;
         }
 
         public boolean isAllOn() {
@@ -96,7 +107,8 @@ public class DevModeController {
                 readGlobalInt(KEY_USB_DEBUG) == 1,
                 readGlobalInt(KEY_WIFI_DEBUG) == 1,
                 hasWriteSecureSettingsPermission(),
-                isWifiConnected()
+                isWifiConnected(),
+                readGlobalInt(KEY_STAY_AWAKE) != 0
         );
     }
 
@@ -147,6 +159,9 @@ public class DevModeController {
             );
         }
 
+        emit(listener, "Enabling Stay awake (while charging)...");
+        boolean awakeOk = enableStayAwake();
+
         sleepQuietly(300L);
         emit(listener, "Enabling USB debugging...");
         boolean usbOk = writeAndVerify(KEY_USB_DEBUG, 1);
@@ -156,7 +171,7 @@ public class DevModeController {
             String msg = usbOk
                     ? "Developer & USB debugging ON. Connect to Wi-Fi to enable Wireless debugging."
                     : "Developer options ON, but USB debugging did not stick and Wi-Fi is disconnected.";
-            return new ToggleResult(false, msg, RecoveryAction.OPEN_WIFI_SETTINGS, snap);
+            return new ToggleResult(false, msg + awakeNote(awakeOk), RecoveryAction.OPEN_WIFI_SETTINGS, snap);
         }
 
         sleepQuietly(300L);
@@ -176,7 +191,7 @@ public class DevModeController {
         if (snap.isAllOn()) {
             return new ToggleResult(
                     true,
-                    "All ON — ready for Windows 11 wireless & wired ADB.",
+                    "All ON — ready for Windows 11 wireless & wired ADB." + awakeNote(awakeOk),
                     RecoveryAction.NONE,
                     snap
             );
@@ -185,6 +200,7 @@ public class DevModeController {
         StringBuilder issue = new StringBuilder("Partial ON: ");
         if (!usbOk) issue.append("USB debugging failed. ");
         if (!wifiOk) issue.append("Wireless debugging refused to stay ON.");
+        issue.append(awakeNote(awakeOk));
         return new ToggleResult(false, issue.toString().trim(), RecoveryAction.OPEN_DEV_OPTIONS, snap);
     }
 
@@ -199,6 +215,9 @@ public class DevModeController {
         sleepQuietly(200L);
         emit(listener, "Disabling Developer options...");
         boolean devOk = writeAndVerify(KEY_DEV_OPTIONS, 0);
+
+        emit(listener, "Restoring Stay awake setting...");
+        restoreStayAwake();
 
         StatusSnapshot snap = readStatus();
         if (snap.isAllOff()) {
@@ -216,6 +235,37 @@ public class DevModeController {
         if (!devOk) issue.append("Developer ");
         issue.append("did not turn off.");
         return new ToggleResult(false, issue.toString().trim(), RecoveryAction.OPEN_DEV_OPTIONS, snap);
+    }
+
+    private String awakeNote(boolean awakeOk) {
+        return awakeOk
+                ? " Stay awake ON while charging."
+                : " (Stay awake could not be enabled.)";
+    }
+
+    /**
+     * Turns on "Stay awake" for every power source. Remembers the previous value (once) so
+     * OFF can put it back. Failure here never fails the ON sequence.
+     */
+    private boolean enableStayAwake() {
+        android.content.SharedPreferences prefs =
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        int current = readGlobalInt(KEY_STAY_AWAKE);
+        if (current != STAY_AWAKE_ALL_SOURCES && !prefs.contains(PREF_PREV_STAY_AWAKE)) {
+            prefs.edit().putInt(PREF_PREV_STAY_AWAKE, current).apply();
+        }
+        return writeAndVerify(KEY_STAY_AWAKE, STAY_AWAKE_ALL_SOURCES);
+    }
+
+    private void restoreStayAwake() {
+        android.content.SharedPreferences prefs =
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        if (prefs.contains(PREF_PREV_STAY_AWAKE)) {
+            int prev = prefs.getInt(PREF_PREV_STAY_AWAKE, 0);
+            if (writeAndVerify(KEY_STAY_AWAKE, prev)) {
+                prefs.edit().remove(PREF_PREV_STAY_AWAKE).apply();
+            }
+        }
     }
 
     private boolean writeAndVerify(String key, int targetValue) {
